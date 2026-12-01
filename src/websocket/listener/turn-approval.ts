@@ -29,6 +29,7 @@ import {
   classifyApprovalsWithSuggestions,
 } from "./approval-suggestions";
 import {
+  isApprovalDeliveryReady,
   type WaitForApprovalTransportOpen,
   waitForApprovalTransportOpen,
 } from "./approval-transport-wait";
@@ -336,20 +337,13 @@ export async function handleApprovalStop(params: {
   );
   let lastExecutionResults: ApprovalResult[] | null = null;
   let lastExecutingToolCallIds: string[] = [];
-  const isDeliveryReady = (): boolean => {
-    const listener = runtime.listener;
-    const scopedSubscribers = getSubscribedListenerConnections(listener, {
-      agent_id: runtime.agentId,
-      conversation_id: runtime.conversationId,
-    });
-    const deliveryOwnerId = runtime.activeConnectionId ?? originConnectionId;
-    if (deliveryOwnerId) {
-      return scopedSubscribers.some(
-        (connection) => connection.id === deliveryOwnerId,
-      );
-    }
-    return scopedSubscribers.length > 0 || isListenerTransportOpen(socket);
-  };
+  const isDeliveryReady = () =>
+    isApprovalDeliveryReady(
+      runtime,
+      socket,
+      originConnectionId,
+      originConnectionCanResume,
+    );
   const getDeliveryOwnerId = (): string | null => {
     const listener = runtime.listener;
     if (
