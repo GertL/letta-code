@@ -93,12 +93,14 @@ async function run(
   signal?: AbortSignal,
   conversationId = "default",
   background: { run_in_background?: boolean; foregroundYieldMs?: number } = {},
+  extraTools: string[] = [],
 ) {
   const { preparedToolContext } =
     await prepareToolExecutionContextForResolvedTarget({
       toolsetPreference: "letta",
       clientToolAllowlist: [
         "CodeMode",
+        ...extraTools,
         "Read",
         "Write",
         "Agent",
@@ -177,12 +179,86 @@ test.each([
   },
 );
 
+test("a successful Bash call returns its text directly to the script", async () => {
+  const result = await run(
+    'return await tools.Bash({ command: "printf plain-output" });',
+    "unrestricted",
+    undefined,
+    "default",
+    {},
+    ["Bash"],
+  );
+  expect(result.status).toBe("success");
+  expect(JSON.parse(result.toolReturn as string).result).toBe("plain-output");
+});
+
+test("sh returns Bash exit failures as plain text and direct Bash calls still throw", async () => {
+  const result = await run(
+    `
+const output = await sh("printf stdout; printf stderr >&2; exit 17");
+const direct = await Promise.allSettled([tools.Bash({ command: "exit 19" })]);
+return [output, direct[0].status, direct[0].reason?.message];
+`,
+    "unrestricted",
+    undefined,
+    "default",
+    {},
+    ["Bash"],
+  );
+  expect(result.status).toBe("success");
+  const [output, status, message] = JSON.parse(
+    result.toolReturn as string,
+  ).result;
+  expect(output).toBe("Exit code: 17\nstdout\nstderr");
+  expect(status).toBe("rejected");
+  expect(message).toContain("Exit code: 19");
+});
+
+test("sh preserves Bash permission errors", async () => {
+  const result = await run(
+    'return await sh("printf unexpected");',
+    "strict",
+    undefined,
+    "default",
+    {},
+    ["Bash"],
+  );
+  expect(result.status).toBe("error");
+  expect(result.toolReturn).toContain("Bash needs approval");
+});
+
+test("sleep resolves and a stop cancels a pending sleep before the next statement", async () => {
+  const completed = await run("await sleep(1); return 'awake';");
+  expect(completed.status).toBe("success");
+  expect(JSON.parse(completed.toolReturn as string).result).toBe("awake");
+
+  const launch = await run(
+    `try {
+  await sleep(60_000);
+} catch (error) {
+  state.sleepError = error.name;
+  throw error;
+}
+return tools.Write({ file_path: args.path, content: "unexpected" });`,
+    "unrestricted",
+    undefined,
+    "default",
+    { foregroundYieldMs: 20 },
+  );
+  const taskId = (launch.toolReturn as string).match(/task ID: (\S+)/)?.[1];
+  expect(taskId).toStartWith("code_mode_");
+  expect(killBackgroundProcess(taskId as string)).toBe(true);
+  const observed = await run("return state.sleepError;");
+  expect(JSON.parse(observed.toolReturn as string).result).toBe("AbortError");
+  expect(existsSync(join(home, "input.txt"))).toBe(false);
+});
+
 test("keeps stored data and state within a conversation while isolating bindings", async () => {
   const first = await run(
     'const local = 1; store("item", { count: local }); state.count = 2;',
     "unrestricted",
     undefined,
-    "conv-code-mode-state",
+    "default",
   );
   expect(first.status).toBe("success");
 
@@ -190,7 +266,7 @@ test("keeps stored data and state within a conversation while isolating bindings
     'return [load("item") ?? null, state.count ?? null, typeof local];';
   const read = (conversationId: string) =>
     run(script, "unrestricted", undefined, conversationId);
-  const retained = await read("conv-code-mode-state");
+  const retained = await read("default");
   const isolated = await read("conv-code-mode-other");
   expect(JSON.parse(retained.toolReturn as string).result).toEqual([
     { count: 1 },
@@ -489,7 +565,10 @@ test("scripts discover and call captured harness-provided tools through the mana
     });
     clearExternalTools();
     return {
-      content: [{ type: "text", text: `thread:${input.thread}` }],
+      content: [
+        { type: "text", text: "thread:" },
+        { type: "text", text: String(input.thread) },
+      ],
       isError: false,
     };
   });
@@ -501,8 +580,8 @@ return { first, second, schema, names: (await listTools()).map(t => t.name), hid
 `);
   expect(result.status).toBe("success");
   const output = JSON.parse(result.toolReturn as string).result;
-  expect(output.first).toBe("thread:123");
-  expect(output.second).toBe("thread:456");
+  expect(output.first).toBe("thread:\n123");
+  expect(output.second).toBe("thread:\n456");
   expect(output.schema.inputSchema.required).toEqual(["thread"]);
   expect(output.names).toContain("fetch_thread");
   expect(output.names).not.toContain("hidden_harness_tool");
